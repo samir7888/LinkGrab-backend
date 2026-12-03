@@ -1,6 +1,6 @@
 """Linkgrab API: detects the platform, lists qualities, and STREAMS the file
 straight to the user's browser. Nothing is ever written to disk."""
-import asyncio, ipaddress, logging, os, re, shutil, socket, subprocess, time
+import asyncio, io, ipaddress, logging, os, re, shutil, socket, subprocess, time
 from collections import defaultdict, deque
 from urllib.parse import quote, urlparse
 
@@ -79,7 +79,8 @@ def extract(url: str, fmt: str | None = None) -> dict:
     if PROXY:
         opts["proxy"] = PROXY
     if COOKIES:
-        opts["cookiefile"] = COOKIES
+        with open(COOKIES, encoding="utf-8") as cf:
+            opts["cookiefile"] = io.StringIO(cf.read())
     try:
         with yt_dlp.YoutubeDL(opts) as y:
             info = y.extract_info(url, download=False)
