@@ -2,3 +2,4 @@ fastapi>=0.115
 uvicorn[standard]>=0.30
 yt-dlp[default]
 httpx>=0.27
+PySocks>=1.7.1

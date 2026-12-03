@@ -1,24 +1,29 @@
 """Linkgrab API: detects the platform, lists qualities, and STREAMS the file
 straight to the user's browser. Nothing is ever written to disk."""
-import asyncio, io, ipaddress, logging, os, re, shutil, socket, subprocess, time
+import asyncio, io, ipaddress, logging, os, random, re, shutil, socket, subprocess, tempfile, time
 from collections import defaultdict, deque
-from urllib.parse import quote, urlparse
+from typing import Callable, TypeVar
+from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
 import yt_dlp
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")]
 LOCALHOST_ORIGIN = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
-PROXY = os.getenv("YTDLP_PROXY") or None
+PROXY_URL = os.getenv("PROXY_URL") or os.getenv("YTDLP_PROXY") or None
+PROXY_LIST = [p.strip() for p in os.getenv("PROXY_LIST", "").split(",") if p.strip()]
 COOKIES = os.getenv("YTDLP_COOKIES_FILE") or None
 MAX_STREAMS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "6"))
 RATE_INFO = int(os.getenv("RATE_LIMIT_INFO_PER_MIN", "20"))
 RATE_DL = int(os.getenv("RATE_LIMIT_DL_PER_MIN", "8"))
 CHUNK = 256 * 1024
+MAX_PROXY_ATTEMPTS = 3
+TMP_DIR = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+T = TypeVar("T")
 
 app = FastAPI(title="Linkgrab API", docs_url=None, redoc_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=["GET", "POST"],
@@ -69,32 +74,115 @@ def friendly(e: Exception) -> str:
     return "We couldn't read that link. Check it and try again."
 
 
-def extract(url: str, fmt: str | None = None) -> dict:
-    url = check_url(url)
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
-            "allowed_extractors": ["default", "-generic"], "socket_timeout": 15,
-            "extractor_retries": 2, "ignore_no_formats_error": True}
-    if fmt:
-        opts["format"] = fmt
-    if PROXY:
-        opts["proxy"] = PROXY
+def mask_proxy(proxy: str | None) -> str:
+    """Return a log-safe proxy URL with username and password masked as ***."""
+    if not proxy:
+        return "direct"
+    p = urlparse(proxy)
+    host = p.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{p.port}" if p.port else ""
+    if p.username is not None or p.password is not None:
+        auth = "***:***" if p.password is not None else "***"
+        netloc = f"{auth}@{host}{port}"
+    else:
+        netloc = f"{host}{port}"
+    return urlunparse((p.scheme, netloc, p.path, "", "", ""))
+
+
+def choose_proxy_attempts(preferred: str | None = None) -> list[str | None]:
+    """Select proxy attempts per request: random rotation over PROXY_LIST, rotating PROXY_URL, or direct."""
+    if PROXY_LIST:
+        pool = random.sample(PROXY_LIST, len(PROXY_LIST))
+        if PROXY_URL and PROXY_URL not in pool:
+            pool.append(PROXY_URL)
+        if preferred and preferred in pool:
+            pool = [preferred] + [p for p in pool if p != preferred]
+        while len(pool) < MAX_PROXY_ATTEMPTS:
+            pool.append(pool[len(pool) % len(PROXY_LIST)])
+        return pool[:MAX_PROXY_ATTEMPTS]
+    if PROXY_URL:
+        return [PROXY_URL] * MAX_PROXY_ATTEMPTS
+    return [None]
+
+
+def get_ydl_opts(base_opts: dict | None = None, proxy: str | None = None) -> dict:
+    """Build consistent yt-dlp options with timeouts, retries, proxy, and read-only-safe cookies."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "allowed_extractors": ["default", "-generic"],
+        "socket_timeout": 15,
+        "retries": 2,
+        "extractor_retries": 2,
+    }
+    if base_opts:
+        opts.update(base_opts)
+    if proxy:
+        opts["proxy"] = proxy
     if COOKIES:
         with open(COOKIES, encoding="utf-8") as cf:
             opts["cookiefile"] = io.StringIO(cf.read())
-    try:
-        with yt_dlp.YoutubeDL(opts) as y:
-            info = y.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        logger.warning("yt-dlp DownloadError for %s: %s", urlparse(url).hostname, e)
-        raise HTTPException(422, friendly(e))
+    return opts
+
+
+def is_retryable_proxy_error(err: Exception) -> bool:
+    """Return True when a DownloadError looks like a proxy, timeout, or 429/403 block."""
+    m = str(err).lower()
+    return bool(re.search(
+        r"proxy|tunnel|socks|timed?\s*out|connection\s+(refused|reset|aborted)|"
+        r"remote end closed|broken pipe|\beof\b|\b429\b|\b403\b|"
+        r"too many requests|reloaded|blocked|\bbot\b|player response",
+        m,
+    ))
+
+
+def run_ydl_with_retry(
+    url: str,
+    base_opts: dict,
+    action: Callable[[yt_dlp.YoutubeDL], T],
+    label: str,
+    preferred_proxy: str | None = None,
+) -> tuple[T, str | None]:
+    """Run a yt-dlp action with up to MAX_PROXY_ATTEMPTS across rotated proxies/sessions."""
+    attempts = choose_proxy_attempts(preferred_proxy)
+    host = urlparse(url).hostname
+    for idx, proxy in enumerate(attempts, 1):
+        masked = mask_proxy(proxy)
+        logger.info("yt-dlp %s attempt %d/%d for %s using %s", label, idx, len(attempts), host, masked)
+        opts = get_ydl_opts(base_opts, proxy=proxy)
+        try:
+            with yt_dlp.YoutubeDL(opts) as y:
+                return action(y), proxy
+        except yt_dlp.utils.DownloadError as e:
+            logger.warning(
+                "yt-dlp %s failed (attempt %d/%d, proxy=%s) for %s: %s",
+                label, idx, len(attempts), masked, host, e,
+            )
+            if idx < len(attempts) and is_retryable_proxy_error(e):
+                continue
+            raise HTTPException(422, friendly(e))
+    raise HTTPException(422, "We couldn't read that link. Check it and try again.")
+
+
+def extract(url: str, fmt: str | None = None) -> tuple[dict, str | None]:
+    url = check_url(url)
+    base_opts: dict = {"skip_download": True, "ignore_no_formats_error": True}
+    if fmt:
+        base_opts["format"] = fmt
+    info, proxy = run_ydl_with_retry(
+        url, base_opts, lambda y: y.extract_info(url, download=False), "extract"
+    )
     if info and info.get("entries"):
         info = next(iter(info["entries"]), None)
     if not info:
         raise HTTPException(422, "Nothing downloadable was found at that link.")
-    return info
+    return info, proxy
 
 
-async def extract_async(url: str, fmt: str | None = None) -> dict:
+async def extract_async(url: str, fmt: str | None = None) -> tuple[dict, str | None]:
     try:
         return await asyncio.to_thread(extract, url, fmt)
     except HTTPException:
@@ -145,7 +233,7 @@ def health():
 @app.post("/api/info")
 async def info(req: InfoReq, request: Request):
     limit(request, "info", RATE_INFO)
-    d = await extract_async(req.url)
+    d, _ = await extract_async(req.url)
     options = build_options(d)
     if not options:
         raise HTTPException(422, "No downloadable media was found at that link.")
@@ -163,21 +251,21 @@ def selector(kind: str, h: int | None) -> str:
     return f"bv*{f}[ext=mp4]+ba[ext=m4a]/bv*{f}+ba/b{f}/b"
 
 
-async def proxy_stream(fmt: dict):
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=60), follow_redirects=True, proxy=PROXY) as c:
+async def proxy_stream(fmt: dict, proxy: str | None = None):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20, read=60), follow_redirects=True, proxy=proxy) as c:
         async with c.stream("GET", fmt["url"], headers=fmt.get("http_headers") or {}) as r:
             r.raise_for_status()
             async for chunk in r.aiter_bytes(CHUNK):
                 yield chunk
 
 
-async def ffmpeg_stream(fmts: list[dict], kind: str):
+async def ffmpeg_stream(fmts: list[dict], kind: str, proxy: str | None = None):
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     fmts = sorted(fmts, key=lambda f: not has(f, "vcodec"))  # video first, audio second
     for f in fmts:
         hdr = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or {}).items())
-        if PROXY and PROXY.startswith("http"):
-            cmd += ["-http_proxy", PROXY]
+        if proxy and proxy.startswith("http"):
+            cmd += ["-http_proxy", proxy]
         if hdr:
             cmd += ["-headers", hdr]
         cmd += ["-i", f["url"]]
@@ -248,12 +336,60 @@ async def guarded(gen):
         slots.release()
 
 
+def cleanup_tmp_dir(path: str):
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def download_to_tmp(
+    url: str,
+    kind: str,
+    height: int | None,
+    tmp_dir: str,
+    preferred_proxy: str | None = None,
+) -> tuple[str, str]:
+    """Download via yt-dlp (used for SOCKS5 proxies where FFmpeg cannot proxy directly) into /tmp."""
+    base_opts: dict = {
+        "format": selector(kind, height),
+        "outtmpl": os.path.join(tmp_dir, "media.%(ext)s"),
+    }
+    if kind == "audio":
+        base_opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+    elif kind == "video":
+        base_opts["merge_output_format"] = "mp4"
+
+    run_ydl_with_retry(
+        url, base_opts, lambda y: y.download([url]), "download", preferred_proxy=preferred_proxy
+    )
+    files = sorted(f for f in os.listdir(tmp_dir) if not f.endswith((".part", ".ytdl")))
+    if not files:
+        raise RuntimeError("yt-dlp did not produce an output file.")
+    file_path = os.path.join(tmp_dir, files[0])
+    ext = os.path.splitext(files[0])[1].lstrip(".").lower() or "mp4"
+    return file_path, ext
+
+
+async def stream_tmp_file(path: str):
+    with open(path, "rb") as f:
+        while chunk := await asyncio.to_thread(f.read, CHUNK):
+            yield chunk
+
+
 @app.get("/api/download")
-async def download(request: Request, url: str, kind: str = "video", height: int | None = None):
+async def download(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    url: str,
+    kind: str = "video",
+    height: int | None = None,
+):
     limit(request, "dl", RATE_DL)
     if kind not in ("video", "audio", "best"):
         raise HTTPException(400, "Invalid download type.")
-    d = await extract_async(url, selector(kind, height))
+    d, selected_proxy = await extract_async(url, selector(kind, height))
     fmts = d.get("requested_formats") or [d]
     if not all(f.get("url") for f in fmts):
         raise HTTPException(422, "This item can't be downloaded.")
@@ -273,7 +409,23 @@ async def download(request: Request, url: str, kind: str = "video", height: int 
     except asyncio.TimeoutError:
         raise HTTPException(503, "We're busy right now. Try again in a minute.")
 
-    gen = guarded(proxy_stream(fmts[0]) if direct else ffmpeg_stream(fmts, kind))
+    name = re.sub(r"[^\w\- ]", "", d.get("title") or "download", flags=re.UNICODE).strip()[:80] or "download"
+    is_socks = bool(selected_proxy and selected_proxy.lower().startswith("socks"))
+    if is_socks:
+        tmp_dir = tempfile.mkdtemp(prefix="linkgrab-", dir=TMP_DIR)
+        try:
+            file_path, ext = await asyncio.to_thread(download_to_tmp, url, kind, height, tmp_dir, selected_proxy)
+        except Exception:
+            slots.release()
+            cleanup_tmp_dir(tmp_dir)
+            raise
+        background_tasks.add_task(cleanup_tmp_dir, tmp_dir)
+        mime = "audio/mpeg" if ext == "mp3" else "video/mp4" if ext == "mp4" else "application/octet-stream"
+        return StreamingResponse(guarded(stream_tmp_file(file_path)), media_type=mime, headers={
+            "Content-Disposition": f"attachment; filename=\"download.{ext}\"; filename*=UTF-8''{quote(name)}.{ext}",
+            "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    gen = guarded(proxy_stream(fmts[0], selected_proxy) if direct else ffmpeg_stream(fmts, kind, selected_proxy))
     try:
         first_chunk = await anext(gen)
     except StopAsyncIteration as e:
@@ -291,7 +443,6 @@ async def download(request: Request, url: str, kind: str = "video", height: int 
         raise HTTPException(502, "The download couldn't start. Check the backend terminal for details.") from e
 
     ext = {"audio": "mp3"}.get(kind) or (d.get("ext") if direct else "mp4") or "mp4"
-    name = re.sub(r"[^\w\- ]", "", d.get("title") or "download", flags=re.UNICODE).strip()[:80] or "download"
     mime = "audio/mpeg" if ext == "mp3" else "video/mp4" if ext == "mp4" else "application/octet-stream"
     return StreamingResponse(stream_after_first(first_chunk, gen), media_type=mime, headers={
         "Content-Disposition": f"attachment; filename=\"download.{ext}\"; filename*=UTF-8''{quote(name)}.{ext}",
