@@ -64,8 +64,8 @@ def friendly(e: Exception) -> str:
         return "We don't support that website yet."
     if "not available" in m or "removed" in m or "unavailable" in m:
         return "This content is unavailable or has been removed."
-    if "429" in m or "bot" in m:
-        return "The platform is limiting requests right now. Try again in a few minutes."
+    if re.search(r"\b429\b|\b403\b|bot|reloaded", m):
+        return "The platform is limiting or blocking requests right now. Try again in a few minutes."
     return "We couldn't read that link. Check it and try again."
 
 
@@ -84,6 +84,7 @@ def extract(url: str, fmt: str | None = None) -> dict:
         with yt_dlp.YoutubeDL(opts) as y:
             info = y.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
+        logger.warning("yt-dlp DownloadError for %s: %s", urlparse(url).hostname, e)
         raise HTTPException(422, friendly(e))
     if info and info.get("entries"):
         info = next(iter(info["entries"]), None)
