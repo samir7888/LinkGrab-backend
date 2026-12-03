@@ -64,7 +64,7 @@ def friendly(e: Exception) -> str:
         return "We don't support that website yet."
     if "not available" in m or "removed" in m or "unavailable" in m:
         return "This content is unavailable or has been removed."
-    if re.search(r"\b429\b|\b403\b|bot|reloaded", m):
+    if re.search(r"\b429\b|\b403\b|bot|reloaded|blocked|player response", m):
         return "The platform is limiting or blocking requests right now. Try again in a few minutes."
     return "We couldn't read that link. Check it and try again."
 
